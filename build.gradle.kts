@@ -38,11 +38,11 @@ android {
     namespace = "org.kde.kdeconnect_tp"
     compileSdk = 37
     defaultConfig {
-        applicationId = "org.kde.kdeconnect_tp"
+        applicationId = "org.kde.kdeconnect_tp.fix"
         minSdk = 23
         targetSdk = 37
         versionCode = 13703
-        versionName = "1.37.3"
+        versionName = "1.37.3-fix1"
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
     buildFeatures {

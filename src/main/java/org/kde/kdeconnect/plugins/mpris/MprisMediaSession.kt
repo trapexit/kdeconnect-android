@@ -15,6 +15,7 @@ import android.content.SharedPreferences.OnSharedPreferenceChangeListener
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
+import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -34,6 +35,7 @@ import org.kde.kdeconnect.plugins.notifications.NotificationReceiver
 import org.kde.kdeconnect.plugins.systemvolume.SystemVolumePlugin
 import org.kde.kdeconnect.plugins.systemvolume.SystemVolumeProvider
 import org.kde.kdeconnect.plugins.systemvolume.SystemVolumeProvider.ProviderStateListener
+import org.kde.kdeconnect_tp.BuildConfig
 import org.kde.kdeconnect_tp.R
 
 /**
@@ -53,6 +55,17 @@ class MprisMediaSession : OnSharedPreferenceChangeListener, NotificationReceiver
 
     // Keep the device preference when the notification and current player are cleared
     private var lastShowingDeviceId: String? = null
+
+    // The notification only needs to be reposted when something visible changes. Position
+    // updates arrive several times per second and would otherwise keep the device awake.
+    @Volatile
+    private var lastNotificationState: NotificationState? = null
+
+    // Android extrapolates the playback position from the last playback state update, so
+    // position-only packets only need to refresh the session occasionally.
+    private var lastSessionUpdateTime: Long = 0L
+    @Volatile
+    private var forceSessionUpdate: Boolean = false
 
     // Holds the device ids for which we can display a notification
     private val mprisDevices = HashSet<String>()
@@ -82,6 +95,8 @@ class MprisMediaSession : OnSharedPreferenceChangeListener, NotificationReceiver
 
         override fun onSeekTo(pos: Long) {
             currentShowingPlayer?.sendSetPosition(pos.toInt())
+            forceSessionUpdate = true
+            updateMediaNotification()
         }
     }
 
@@ -270,6 +285,75 @@ class MprisMediaSession : OnSharedPreferenceChangeListener, NotificationReceiver
             playbackState.setState(PlaybackStateCompat.STATE_PAUSED, player.position, 0.0f)
         }
 
+        var playbackActions: Long = 0
+        if (player.isGoPreviousAllowed) {
+            playbackActions = playbackActions or PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+        }
+        if (player.isPlaying && player.isPauseAllowed) {
+            playbackActions = playbackActions or PlaybackStateCompat.ACTION_PAUSE
+        }
+        if (!player.isPlaying && player.isPlayAllowed) {
+            playbackActions = playbackActions or PlaybackStateCompat.ACTION_PLAY
+        }
+        if (player.isGoNextAllowed) {
+            playbackActions = playbackActions or PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+        }
+        // Documentation says that this was added in Lollipop (21) but it seems to cause crashes on < Pie (28)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && player.isSeekAllowed) {
+            playbackActions = playbackActions or PlaybackStateCompat.ACTION_SEEK_TO
+        }
+        playbackState.setActions(playbackActions)
+
+        val notificationState = NotificationState(
+            deviceId = deviceId,
+            deviceName = device.name,
+            playerName = player.playerName,
+            title = player.title,
+            artist = player.artist,
+            album = player.album,
+            albumArtUrl = player.albumArtUrl,
+            hasAlbumArt = albumArt != null,
+            isPlaying = player.isPlaying,
+            isPlayAllowed = player.isPlayAllowed,
+            isPauseAllowed = player.isPauseAllowed,
+            isGoPreviousAllowed = player.isGoPreviousAllowed,
+            isGoNextAllowed = player.isGoNextAllowed,
+            isSeekAllowed = player.isSeekAllowed,
+            length = player.length,
+        )
+
+        // Keep the media session up to date (the system extrapolates the position between
+        // updates), but do not repost the notification unless something visible changed.
+        // MPRIS position updates otherwise generate a NotificationManager wakelock per packet.
+        val notificationUnchanged = synchronized(instance) {
+            val mediaSession = mediaSession ?: MediaSessionCompat(context, MPRIS_MEDIA_SESSION_TAG).apply {
+                setCallback(mediaSessionCallback, Handler(context.mainLooper))
+            }
+            configureRemotePlayback(mediaSession)
+            val unchanged = notificationState == lastNotificationState
+            val now = SystemClock.elapsedRealtime()
+            val sessionRefreshDue = forceSessionUpdate ||
+                (player.isPlaying && now - lastSessionUpdateTime >= PLAYBACK_STATE_UPDATE_INTERVAL_MS)
+            if (!unchanged || sessionRefreshDue) {
+                if (!unchanged) {
+                    mediaSession.setMetadata(metadata.build())
+                }
+                mediaSession.setPlaybackState(playbackState.build())
+                lastSessionUpdateTime = now
+                forceSessionUpdate = false
+            }
+            mediaSession.isActive = true
+            if (this.mediaSession == null) {
+                this.mediaSession = mediaSession
+            }
+            unchanged
+        }
+        if (notificationUnchanged) {
+            currentShowingPlayer = player
+            lastShowingDeviceId = deviceId
+            return
+        }
+
         // Create all actions (previous/play/pause/next)
         val iPlay = Intent(context, MprisMediaNotificationReceiver::class.java).apply {
             setAction(MprisMediaNotificationReceiver.ACTION_PLAY)
@@ -383,34 +467,22 @@ class MprisMediaSession : OnSharedPreferenceChangeListener, NotificationReceiver
 
         // Add media control actions
         var numActions = 0
-        var playbackActions: Long = 0
         if (player.isGoPreviousAllowed) {
             notification.addAction(aPrevious.build())
-            playbackActions = playbackActions or PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
             ++numActions
         }
         if (player.isPlaying && player.isPauseAllowed) {
             notification.addAction(aPause.build())
-            playbackActions = playbackActions or PlaybackStateCompat.ACTION_PAUSE
             ++numActions
         }
         if (!player.isPlaying && player.isPlayAllowed) {
             notification.addAction(aPlay.build())
-            playbackActions = playbackActions or PlaybackStateCompat.ACTION_PLAY
             ++numActions
         }
         if (player.isGoNextAllowed) {
             notification.addAction(aNext.build())
-            playbackActions = playbackActions or PlaybackStateCompat.ACTION_SKIP_TO_NEXT
             ++numActions
         }
-        // Documentation says that this was added in Lollipop (21) but it seems to cause crashes on < Pie (28)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            if (player.isSeekAllowed) {
-                playbackActions = playbackActions or PlaybackStateCompat.ACTION_SEEK_TO
-            }
-        }
-        playbackState.setActions(playbackActions)
 
         // Only allow deletion if no music is player
         notification.setOngoing(player.isPlaying)
@@ -428,20 +500,13 @@ class MprisMediaSession : OnSharedPreferenceChangeListener, NotificationReceiver
 
         // Display the notification
         synchronized(instance) {
-            val mediaSession = mediaSession ?: MediaSessionCompat(context, MPRIS_MEDIA_SESSION_TAG).apply {
-                setCallback(mediaSessionCallback, Handler(context.mainLooper))
-            }
-            configureRemotePlayback(mediaSession)
-            mediaSession.setMetadata(metadata.build())
-            mediaSession.setPlaybackState(playbackState.build())
+            val mediaSession = mediaSession ?: return@synchronized
             mediaStyle.setMediaSession(mediaSession.sessionToken)
             notification.setStyle(mediaStyle)
             mediaSession.isActive = true
-            if (this.mediaSession == null) {
-                this.mediaSession = mediaSession
-            }
             context.getSystemService<NotificationManager>()
                 ?.notify(MPRIS_MEDIA_NOTIFICATION_ID, notification.build())
+            lastNotificationState = notificationState
         }
 
         currentShowingPlayer = player
@@ -456,6 +521,9 @@ class MprisMediaSession : OnSharedPreferenceChangeListener, NotificationReceiver
         // Clear the current player and media session
         currentShowingPlayer = null
         synchronized(instance) {
+            lastNotificationState = null
+            lastSessionUpdateTime = 0L
+            forceSessionUpdate = false
             mediaSession?.apply {
                 setPlaybackState(PlaybackStateCompat.Builder().build())
                 setMetadata(MediaMetadataCompat.Builder().build())
@@ -514,12 +582,38 @@ class MprisMediaSession : OnSharedPreferenceChangeListener, NotificationReceiver
     private fun StatusBarNotification.isSpotify(): Boolean =
         this.packageName == SPOTIFY_PACKAGE_NAME
 
+    /**
+     * Everything that affects the visible media notification.
+     *
+     * Deliberately excludes [MprisPlayer.position]: playback position updates arrive several
+     * times per second, and including them would make this comparison useless.
+     */
+    private data class NotificationState(
+        val deviceId: String,
+        val deviceName: String,
+        val playerName: String,
+        val title: String,
+        val artist: String,
+        val album: String,
+        val albumArtUrl: String,
+        val hasAlbumArt: Boolean,
+        val isPlaying: Boolean,
+        val isPlayAllowed: Boolean,
+        val isPauseAllowed: Boolean,
+        val isGoPreviousAllowed: Boolean,
+        val isGoNextAllowed: Boolean,
+        val isSeekAllowed: Boolean,
+        val length: Long,
+    )
+
     companion object {
         private const val TAG = "MprisMediaSession"
 
         private const val MPRIS_MEDIA_NOTIFICATION_ID =
             0x91b70463.toInt() // echo MprisNotification | md5sum | head -c 8
-        private const val MPRIS_MEDIA_SESSION_TAG = "org.kde.kdeconnect_tp.media_session"
+        private val MPRIS_MEDIA_SESSION_TAG = BuildConfig.APPLICATION_ID + ".media_session"
+
+        private const val PLAYBACK_STATE_UPDATE_INTERVAL_MS = 10_000L
 
         private const val SPOTIFY_PACKAGE_NAME = "com.spotify.music"
 
